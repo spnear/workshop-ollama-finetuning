@@ -6,11 +6,19 @@ from typing import Optional
 
 import torch
 import yaml
-from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
+from peft import (
+    AdaLoraConfig,
+    IA3Config,
+    LoraConfig,
+    PeftModel,
+    get_peft_model,
+    prepare_model_for_kbit_training,
+)
 from torch.utils.data import Dataset
 from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
+    TrainerCallback,
     Trainer,
     TrainingArguments,
 )
@@ -19,6 +27,15 @@ from src.data_loader import DataLoader as ExampleLoader
 from src.data_loader import TrainingExample
 
 logger = logging.getLogger(__name__)
+
+
+class AdaLoraBudgetCallback(TrainerCallback):
+    """Update AdaLoRA's rank budget after each optimizer step."""
+
+    def on_step_end(self, args, state, control, model=None, **kwargs):
+        if model is not None and hasattr(model.base_model, "update_and_allocate"):
+            model.base_model.update_and_allocate(state.global_step)
+        return control
 
 
 class ChatDataset(Dataset):
@@ -140,8 +157,8 @@ class OllamaTrainer:
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
         method = training_cfg.get("method", "lora").lower()
-        if method not in {"lora", "qlora"}:
-            raise ValueError("training.method must be 'lora' or 'qlora'")
+        if method not in {"lora", "qlora", "adalora", "ia3"}:
+            raise ValueError("training.method must be one of: lora, qlora, adalora, ia3")
         if method == "qlora" and device != "cuda":
             raise RuntimeError("QLoRA requires a CUDA GPU. Select a GPU runtime in Colab.")
 
@@ -173,15 +190,48 @@ class OllamaTrainer:
 
         use_adapter = training_cfg.get("use_lora", True)
         if use_adapter:
-            lora_config = LoraConfig(
-                task_type="CAUSAL_LM",
-                r=training_cfg.get("lora_rank", 16),
-                lora_alpha=training_cfg.get("lora_alpha", 32),
-                lora_dropout=training_cfg.get("lora_dropout", 0.05),
-                target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
-                bias="none",
+            target_modules = training_cfg.get(
+                "target_modules", ["q_proj", "k_proj", "v_proj", "o_proj"]
             )
-            model = get_peft_model(model, lora_config)
+            if method in {"lora", "qlora"}:
+                adapter_config = LoraConfig(
+                    task_type="CAUSAL_LM",
+                    r=training_cfg.get("lora_rank", 16),
+                    lora_alpha=training_cfg.get("lora_alpha", 32),
+                    lora_dropout=training_cfg.get("lora_dropout", 0.05),
+                    target_modules=target_modules,
+                    bias="none",
+                )
+            elif method == "adalora":
+                # AdaLoRA reallocates rank over the run, so compute planned optimizer steps.
+                updates_per_epoch = max(
+                    1,
+                    (len(self._load_examples("train_file")) + training_cfg["batch_size"] - 1)
+                    // (training_cfg["batch_size"] * training_cfg.get("gradient_accumulation_steps", 1)),
+                )
+                total_steps = updates_per_epoch * training_cfg["epochs"]
+                adapter_config = AdaLoraConfig(
+                    task_type="CAUSAL_LM",
+                    init_r=training_cfg.get("adalora_init_rank", 12),
+                    target_r=training_cfg.get("adalora_target_rank", 8),
+                    lora_alpha=training_cfg.get("lora_alpha", 32),
+                    lora_dropout=training_cfg.get("lora_dropout", 0.05),
+                    target_modules=target_modules,
+                    total_step=total_steps,
+                    tinit=max(1, int(total_steps * 0.1)),
+                    tfinal=max(1, int(total_steps * 0.1)),
+                )
+            else:  # IA3
+                adapter_config = IA3Config(
+                    task_type="CAUSAL_LM",
+                    target_modules=training_cfg.get(
+                        "ia3_target_modules", ["k_proj", "v_proj", "down_proj"]
+                    ),
+                    feedforward_modules=training_cfg.get(
+                        "ia3_feedforward_modules", ["down_proj"]
+                    ),
+                )
+            model = get_peft_model(model, adapter_config)
             model.print_trainable_parameters()
 
         max_length = training_cfg.get("max_length", 512)
@@ -217,6 +267,7 @@ class OllamaTrainer:
             train_dataset=train_dataset,
             eval_dataset=eval_dataset,
             data_collator=PadCollator(tokenizer.pad_token_id),
+            callbacks=[AdaLoraBudgetCallback()] if method == "adalora" else None,
         )
 
         trainer.train()
@@ -226,7 +277,10 @@ class OllamaTrainer:
 
         if use_adapter:
             model.save_pretrained(str(adapter_dir))
-            if method == "qlora":
+            if method == "adalora":
+                # PEFT does not currently implement merge_and_unload for AdaLoRA.
+                merged_model = None
+            elif method == "qlora":
                 # Merge into an unquantized base model for reliable GGUF export.
                 del model
                 if device == "cuda":
@@ -244,8 +298,9 @@ class OllamaTrainer:
         else:
             merged_model = model
 
-        merged_model.save_pretrained(str(merged_dir))
-        tokenizer.save_pretrained(str(merged_dir))
+        if merged_model is not None:
+            merged_model.save_pretrained(str(merged_dir))
+            tokenizer.save_pretrained(str(merged_dir))
 
         log_history = trainer.state.log_history
 
@@ -264,7 +319,7 @@ class OllamaTrainer:
             "final_loss": train_losses[-1] if train_losses else None,
             "log_history": log_history,
             "adapter_dir": str(adapter_dir) if training_cfg.get("use_lora", True) else None,
-            "merged_dir": str(merged_dir),
+            "merged_dir": str(merged_dir) if merged_model is not None else None,
         }
 
         logger.info(f"Fine-tuning complete: {result}")
