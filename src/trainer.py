@@ -310,6 +310,7 @@ class OllamaTrainer:
         if merged_model is not None:
             merged_model.save_pretrained(str(merged_dir))
             tokenizer.save_pretrained(str(merged_dir))
+        has_merged_model = merged_model is not None
 
         log_history = trainer.state.log_history
 
@@ -328,7 +329,7 @@ class OllamaTrainer:
             "final_loss": train_losses[-1] if train_losses else None,
             "log_history": log_history,
             "adapter_dir": str(adapter_dir) if training_cfg.get("use_lora", True) else None,
-            "merged_dir": str(merged_dir) if merged_model is not None else None,
+            "merged_dir": str(merged_dir) if has_merged_model else None,
         }
 
         logger.info(f"Fine-tuning complete: {result}")
