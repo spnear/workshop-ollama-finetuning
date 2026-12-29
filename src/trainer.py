@@ -6,7 +6,7 @@ from typing import Optional
 
 import torch
 import yaml
-from peft import LoraConfig, get_peft_model
+from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
 from torch.utils.data import Dataset
 from transformers import (
     AutoModelForCausalLM,
@@ -139,12 +139,40 @@ class OllamaTrainer:
             tokenizer.pad_token = tokenizer.eos_token
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        model = AutoModelForCausalLM.from_pretrained(
-            self.model_name,
-            torch_dtype=torch.float16 if device == "cuda" else torch.float32,
-        ).to(device)
+        method = training_cfg.get("method", "lora").lower()
+        if method not in {"lora", "qlora"}:
+            raise ValueError("training.method must be 'lora' or 'qlora'")
+        if method == "qlora" and device != "cuda":
+            raise RuntimeError("QLoRA requires a CUDA GPU. Select a GPU runtime in Colab.")
 
-        if training_cfg.get("use_lora", True):
+        if method == "qlora":
+            from transformers import BitsAndBytesConfig
+
+            quantization_config = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type=training_cfg.get("bnb_4bit_quant_type", "nf4"),
+                bnb_4bit_use_double_quant=training_cfg.get("bnb_4bit_use_double_quant", True),
+                bnb_4bit_compute_dtype=torch.float16,
+            )
+            model = AutoModelForCausalLM.from_pretrained(
+                self.model_name,
+                quantization_config=quantization_config,
+                device_map={"": 0},
+                attn_implementation="eager",
+            )
+            model.config.use_cache = False
+            model = prepare_model_for_kbit_training(
+                model,
+                use_gradient_checkpointing=training_cfg.get("gradient_checkpointing", True),
+            )
+        else:
+            model = AutoModelForCausalLM.from_pretrained(
+                self.model_name,
+                torch_dtype=torch.float16 if device == "cuda" else torch.float32,
+            ).to(device)
+
+        use_adapter = training_cfg.get("use_lora", True)
+        if use_adapter:
             lora_config = LoraConfig(
                 task_type="CAUSAL_LM",
                 r=training_cfg.get("lora_rank", 16),
@@ -196,9 +224,23 @@ class OllamaTrainer:
         adapter_dir = self.output_dir / "adapter"
         merged_dir = self.output_dir / "merged"
 
-        if training_cfg.get("use_lora", True):
+        if use_adapter:
             model.save_pretrained(str(adapter_dir))
-            merged_model = model.merge_and_unload()
+            if method == "qlora":
+                # Merge into an unquantized base model for reliable GGUF export.
+                del model
+                if device == "cuda":
+                    torch.cuda.empty_cache()
+                base_model = AutoModelForCausalLM.from_pretrained(
+                    self.model_name,
+                    torch_dtype=torch.float16,
+                    attn_implementation="eager",
+                ).to(device)
+                merged_model = PeftModel.from_pretrained(
+                    base_model, str(adapter_dir)
+                ).merge_and_unload()
+            else:
+                merged_model = model.merge_and_unload()
         else:
             merged_model = model
 
@@ -237,5 +279,6 @@ Fine-tuning Configuration:
   Epochs: {training["epochs"]}
   Batch Size: {training["batch_size"]}
   Learning Rate: {training["learning_rate"]}
+  Method: {training.get("method", "lora").upper()}
   LoRA: {training.get("use_lora", False)}
 """

@@ -6,6 +6,8 @@ model:
   quantization: "q8_0"  # GGUF export type used when converting the merged model (not a training-time quantization)
 
 training:
+  # Choose "lora" (default) or "qlora". QLoRA needs a CUDA GPU + bitsandbytes.
+  method: "lora"
   epochs: 8
   batch_size: 8
   learning_rate: 2.0e-4
@@ -18,6 +20,9 @@ training:
   lora_rank: 16
   lora_alpha: 32
   lora_dropout: 0.05
+  bnb_4bit_quant_type: "nf4"
+  bnb_4bit_use_double_quant: true
+  gradient_checkpointing: true
 
 data:
   train_file: "data/curated/train.jsonl"

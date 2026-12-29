@@ -9,7 +9,7 @@ This workshop teaches how to fine-tune a small Llama model using the **LoRA** (L
 By the end of the workshop, attendees will understand how to:
 
 - Prepare, validate, and explore an instruction dataset for fine-tuning.
-- Fine-tune a small Llama model (TinyLlama-1.1B-Chat) with LoRA using `transformers`, `peft`, and `accelerate` on a Colab GPU runtime.
+- Fine-tune a small Llama model (TinyLlama-1.1B-Chat) with LoRA or QLoRA using `transformers`, `peft`, and `accelerate` on a Colab GPU runtime.
 - Export the merged model to GGUF and serve it locally with Ollama.
 - Evaluate the fine-tuned model against the base model on a held-out test set.
 
@@ -53,6 +53,12 @@ Run in order — each depends on state (cloned repo, installed deps, cached mode
   - `finetune_llama.py` — runs `OllamaTrainer` from the command line (`--config`, `--model`, `--epochs`, `--batch-size` overrides).
   - `serve_model.py` — runs the GGUF export + Ollama registration from the command line, with an optional test prompt.
 - `config/training_config.yaml` — LoRA hyperparameters, training args, data split ratios, and output/checkpoint settings consumed by `OllamaTrainer`.
+
+### LoRA and QLoRA
+
+Set `training.method` in `config/training_config.yaml` to `lora` (default) or `qlora`. QLoRA loads the base model in 4-bit NF4 with double quantization, trains the same LoRA adapters, then reloads the base model in FP16 to merge the adapter before GGUF export. This keeps the existing Ollama deployment flow intact.
+
+QLoRA requires a Linux CUDA runtime supported by `bitsandbytes`; use a Colab GPU runtime (T4 or better). Notebook 01 installs the optional `bitsandbytes` dependency for Colab. For a manual Colab setup, run `pip install bitsandbytes`. The regular LoRA path remains suitable for local CPU use. Bitsandbytes QLoRA is not the Apple MLX QLoRA path.
 
 ## License
 
