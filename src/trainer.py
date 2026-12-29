@@ -1,5 +1,6 @@
 """LoRA fine-tuning trainer for TinyLlama, using transformers + peft."""
 
+import inspect
 import logging
 from pathlib import Path
 from typing import Optional
@@ -242,13 +243,21 @@ class OllamaTrainer:
         )
 
         checkpoint_dir = self.output_dir / "checkpoint"
+        warmup_ratio = float(training_cfg.get("warmup_ratio", 0.1))
+        # Transformers 5 replaced warmup_ratio with warmup_steps; in v5 a float
+        # below 1 is interpreted as a fraction of the total training steps.
+        warmup_arg = (
+            {"warmup_ratio": warmup_ratio}
+            if "warmup_ratio" in inspect.signature(TrainingArguments).parameters
+            else {"warmup_steps": warmup_ratio}
+        )
         training_args = TrainingArguments(
             output_dir=str(checkpoint_dir),
             num_train_epochs=training_cfg["epochs"],
             per_device_train_batch_size=training_cfg["batch_size"],
             gradient_accumulation_steps=training_cfg.get("gradient_accumulation_steps", 1),
             learning_rate=float(training_cfg["learning_rate"]),
-            warmup_ratio=float(training_cfg.get("warmup_ratio", 0.1)),
+            **warmup_arg,
             save_steps=output_cfg.get("save_steps", 50),
             save_total_limit=output_cfg.get("save_total_limit", 3),
             eval_steps=output_cfg.get("eval_steps", 25),
